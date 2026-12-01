@@ -64,10 +64,15 @@ before a short-lived signed URL is returned. Existing objects are not copied:
 files that exist only in the old Cloudflare R2 bucket remain there and cannot be
 opened from Smart-Print after switching to Supabase.
 
-Schedule cleanup of abandoned objects under the `staging/` prefix. Do not set
-bucket-wide expiry for permanent order files. Application settings and
-deployment steps, including Render/Vercel configuration and database
-migrations, are maintained in [SECURITY-OPERATIONS.md](./SECURITY-OPERATIONS.md).
+Schedule cleanup of abandoned objects under the `staging/` prefix. The hourly
+application retention worker deletes files for orders still unfinished after
+`SMARTPRINT_UNFINISHED_FILE_RETENTION_DAYS` (default: 1 day), and deletes
+completed-order files after `SMARTPRINT_FILE_RETENTION_DAYS` (default: 1 day
+after completion). Order and customer records remain after their files are
+removed. Do not set bucket-wide expiry for order documents. Application
+settings and deployment steps, including Render/Vercel configuration and
+database migrations, are maintained in
+[SECURITY-OPERATIONS.md](./SECURITY-OPERATIONS.md).
 
 ## Neon PostgreSQL and Aiven migration
 

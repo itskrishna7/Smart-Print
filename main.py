@@ -170,6 +170,9 @@ except ValueError as error:
     raise RuntimeError("SMARTPRINT_FILE_RETENTION_DAYS must be a positive integer.") from error
 if FILE_RETENTION_DAYS < 1:
     raise RuntimeError("SMARTPRINT_FILE_RETENTION_DAYS must be a positive integer.")
+UNFINISHED_FILE_RETENTION_DAYS = _positive_int_setting(
+    "SMARTPRINT_UNFINISHED_FILE_RETENTION_DAYS", 1
+)
 
 
 def _hash_password(password: str) -> str:
@@ -699,7 +702,9 @@ def _delete_upload_file(filename: str) -> bool:
 
 
 def cleanup_expired_files() -> dict[str, int]:
-    cutoff = datetime.now(timezone.utc) - timedelta(days=FILE_RETENTION_DAYS)
+    now = datetime.now(timezone.utc)
+    completed_cutoff = now - timedelta(days=FILE_RETENTION_DAYS)
+    unfinished_cutoff = now - timedelta(days=UNFINISHED_FILE_RETENTION_DAYS)
     db = get_db_connection()
     cursor = db.cursor(row_factory=dict_row)
     removed_documents = 0
@@ -715,7 +720,7 @@ def cleanup_expired_files() -> dict[str, int]:
               AND o.completed_at <= %s
               AND d.file_deleted_at IS NULL
             """,
-            (cutoff,),
+            (completed_cutoff,),
         )
         expired_documents = cursor.fetchall()
         removed_document_ids = [
@@ -729,6 +734,30 @@ def cleanup_expired_files() -> dict[str, int]:
                 removed_document_ids,
             )
             removed_documents = len(removed_document_ids)
+
+        cursor.execute(
+            """
+            SELECT d.document_id, d.storage_filename
+            FROM order_documents d
+            JOIN orders o ON o.order_id = d.order_id
+            WHERE o.order_status <> 'Completed'
+              AND o.created_at <= %s
+              AND d.file_deleted_at IS NULL
+            """,
+            (unfinished_cutoff,),
+        )
+        expired_unfinished_documents = cursor.fetchall()
+        removed_unfinished_document_ids = [
+            (item["document_id"],)
+            for item in expired_unfinished_documents
+            if _delete_upload_file(item["storage_filename"])
+        ]
+        if removed_unfinished_document_ids:
+            cursor.executemany(
+                "UPDATE order_documents SET file_deleted_at = CURRENT_TIMESTAMP WHERE document_id = %s",
+                removed_unfinished_document_ids,
+            )
+            removed_documents += len(removed_unfinished_document_ids)
 
         cursor.execute(
             """
@@ -751,7 +780,42 @@ def cleanup_expired_files() -> dict[str, int]:
                     )
               )
             """,
-            (cutoff, cutoff),
+            (completed_cutoff, completed_cutoff),
+        )
+        for item in cursor.fetchall():
+            filename = item.get("filename") or ""
+            if filename and os.path.basename(filename) == filename:
+                _delete_upload_file(filename)
+
+        cursor.execute(
+            """
+            SELECT o.filename
+            FROM orders o
+            WHERE o.order_status <> 'Completed'
+              AND o.created_at <= %s
+              AND NOT EXISTS (
+                  SELECT 1 FROM order_documents d WHERE d.order_id = o.order_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM orders other_order
+                  WHERE other_order.filename = o.filename
+                    AND (
+                        (
+                            other_order.order_status = 'Completed'
+                            AND (
+                                other_order.completed_at IS NULL
+                                OR other_order.completed_at > %s
+                            )
+                        )
+                        OR (
+                            other_order.order_status <> 'Completed'
+                            AND other_order.created_at > %s
+                        )
+                    )
+              )
+            """,
+            (unfinished_cutoff, completed_cutoff, unfinished_cutoff),
         )
         for item in cursor.fetchall():
             filename = item.get("filename") or ""
@@ -765,13 +829,17 @@ def cleanup_expired_files() -> dict[str, int]:
             JOIN batch_export_orders beo ON beo.export_id = be.export_id
             JOIN orders o ON o.order_id = beo.order_id
             GROUP BY be.export_id
-            HAVING SUM(
-                CASE WHEN o.order_status = 'Completed' AND o.completed_at IS NOT NULL
-                THEN 1 ELSE 0 END
-            ) = COUNT(DISTINCT beo.order_id)
-            AND MAX(o.completed_at) <= %s
+            HAVING COUNT(DISTINCT beo.order_id) = COUNT(DISTINCT CASE
+                WHEN o.order_status = 'Completed'
+                  AND o.completed_at IS NOT NULL
+                  AND o.completed_at <= %s
+                THEN beo.order_id
+                WHEN o.order_status <> 'Completed'
+                  AND o.created_at <= %s
+                THEN beo.order_id
+            END)
             """,
-            (cutoff,),
+            (completed_cutoff, unfinished_cutoff),
         )
         for export in cursor.fetchall():
             cursor.execute(

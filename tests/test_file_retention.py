@@ -10,24 +10,53 @@ import main
 
 
 class RetentionCursor:
-    def __init__(self, batch_files):
+    def __init__(
+        self,
+        batch_files,
+        *,
+        completed_documents=None,
+        unfinished_documents=None,
+        unfinished_legacy_files=None,
+        expired_exports=None,
+    ):
         self.batch_files = batch_files
+        self.completed_documents = (
+            [{"document_id": 7, "storage_filename": "expired-source.pdf"}]
+            if completed_documents is None
+            else completed_documents
+        )
+        self.unfinished_documents = unfinished_documents or []
+        self.unfinished_legacy_files = unfinished_legacy_files or []
+        self.expired_exports = (
+            [{"export_id": "completed-export"}]
+            if expired_exports is None
+            else [{"export_id": export_id} for export_id in expired_exports]
+        )
         self.rows = []
         self.current_export_id = None
         self.deleted_documents = []
         self.deleted_exports = []
         self.queries = []
         self.cutoff = None
+        self.unfinished_cutoff = None
 
     def execute(self, query, params=()):
         self.queries.append((query, params))
         if "SELECT d.document_id, d.storage_filename" in query:
-            self.cutoff = params[0]
-            self.rows = [{"document_id": 7, "storage_filename": "expired-source.pdf"}]
+            if "o.order_status = 'Completed'" in query:
+                self.cutoff = params[0]
+                self.rows = self.completed_documents
+            else:
+                self.unfinished_cutoff = params[0]
+                self.rows = self.unfinished_documents
         elif "SELECT o.filename" in query:
-            self.rows = []
+            self.rows = (
+                []
+                if "o.order_status = 'Completed'" in query
+                else self.unfinished_legacy_files
+            )
         elif "SELECT be.export_id" in query:
-            self.rows = [{"export_id": "completed-export"}]
+            self.rows = self.expired_exports
         elif "SELECT filename FROM batch_export_files" in query:
             self.current_export_id = params[0]
             self.rows = [{"filename": name} for name in self.batch_files[self.current_export_id]]
@@ -94,6 +123,48 @@ class FileRetentionTests(unittest.TestCase):
             self.assertTrue(any("COUNT(DISTINCT beo.order_id)" in query for query, _ in cursor.queries))
             age_seconds = (datetime.now(timezone.utc) - cursor.cutoff).total_seconds()
             self.assertAlmostEqual(age_seconds, main.FILE_RETENTION_DAYS * 24 * 60 * 60, delta=5)
+
+    def test_unfinished_order_files_expire_after_configured_retention(self):
+        with tempfile.TemporaryDirectory() as upload_dir:
+            expired_document = os.path.join(upload_dir, "expired-unfinished.pdf")
+            expired_legacy_file = os.path.join(upload_dir, "expired-legacy.pdf")
+            expired_batch_file = os.path.join(upload_dir, "expired-batch.pdf")
+            for path in (expired_document, expired_legacy_file, expired_batch_file):
+                with open(path, "wb") as file:
+                    file.write(b"test PDF data")
+
+            cursor = RetentionCursor(
+                {"expired-unfinished-export": ["expired-batch.pdf"]},
+                completed_documents=[],
+                unfinished_documents=[
+                    {"document_id": 8, "storage_filename": "expired-unfinished.pdf"}
+                ],
+                unfinished_legacy_files=[{"filename": "expired-legacy.pdf"}],
+                expired_exports=["expired-unfinished-export"],
+            )
+            connection = RetentionConnection(cursor)
+            with patch.object(main, "UPLOAD_DIR", upload_dir), patch.object(
+                main, "get_db_connection", return_value=connection
+            ), patch.object(main, "UNFINISHED_FILE_RETENTION_DAYS", 1):
+                result = main.cleanup_expired_files()
+
+            self.assertFalse(os.path.exists(expired_document))
+            self.assertFalse(os.path.exists(expired_legacy_file))
+            self.assertFalse(os.path.exists(expired_batch_file))
+            self.assertEqual(result, {"documents": 1, "batch_exports": 1})
+            self.assertEqual(cursor.deleted_documents, [8])
+            self.assertEqual(cursor.deleted_exports, ["expired-unfinished-export"])
+            age_seconds = (
+                datetime.now(timezone.utc) - cursor.unfinished_cutoff
+            ).total_seconds()
+            self.assertAlmostEqual(age_seconds, 24 * 60 * 60, delta=5)
+            self.assertTrue(
+                any(
+                    "o.order_status <> 'Completed'" in query
+                    and "o.created_at <= %s" in query
+                    for query, _ in cursor.queries
+                )
+            )
 
     def test_file_deletion_rejects_paths_outside_upload_directory(self):
         with tempfile.TemporaryDirectory() as temp_dir:
