@@ -2424,6 +2424,7 @@ def create_branch(
 @app.post("/printers/")
 def add_printer(
     request: Request,
+    background_tasks: BackgroundTasks,
     printer_name: str = Form(...),
     model: str = Form(""),
     branch_id: int = Form(...),
@@ -2440,13 +2441,15 @@ def add_printer(
         db.commit()
         db.close()
         
-        # Broadcast new printer
-        asyncio.create_task(manager.broadcast({
-            "type": "new_printer",
-            "owner_id": owner_id,
-            "printer_name": printer_name,
-            "branch_id": branch_id
-        }))
+        background_tasks.add_task(
+            manager.broadcast,
+            {
+                "type": "new_printer",
+                "owner_id": owner_id,
+                "printer_name": printer_name,
+                "branch_id": branch_id,
+            },
+        )
         
         return {"status": "success", "message": "Printer added successfully!"}
     except HTTPException:

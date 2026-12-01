@@ -8,7 +8,7 @@ import threading
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 os.environ["SMARTPRINT_ENV"] = "development"
 
@@ -64,6 +64,75 @@ class RecordingOrderConnection:
 
 
 class IndependentAuditRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_add_printer_schedules_broadcast_from_sync_worker_thread(self):
+        class PrinterCursor:
+            def __init__(self):
+                self.queries = []
+
+            def execute(self, query, params=()):
+                self.queries.append((query, params))
+
+            def fetchone(self):
+                return (12,)
+
+        class PrinterConnection:
+            def __init__(self):
+                self.cursor_instance = PrinterCursor()
+                self.committed = False
+                self.closed = False
+
+            def cursor(self):
+                return self.cursor_instance
+
+            def commit(self):
+                self.committed = True
+
+            def close(self):
+                self.closed = True
+
+        connection = PrinterConnection()
+        background_tasks = main.BackgroundTasks()
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/printers/",
+                "headers": [],
+                "client": ("192.0.2.10", 12345),
+                "server": ("testserver", 80),
+                "scheme": "http",
+                "query_string": b"",
+                "http_version": "1.1",
+            }
+        )
+
+        with (
+            patch.object(main, "get_db_connection", return_value=connection),
+            patch.object(main, "_owner_id", return_value=7),
+            patch.object(main.manager, "broadcast", new_callable=AsyncMock) as broadcast,
+        ):
+            result = await asyncio.to_thread(
+                main.add_printer,
+                request,
+                background_tasks,
+                "Canon-2",
+                "",
+                12,
+            )
+            await background_tasks()
+
+        self.assertEqual(result["status"], "success")
+        self.assertTrue(connection.committed)
+        self.assertTrue(connection.closed)
+        broadcast.assert_awaited_once_with(
+            {
+                "type": "new_printer",
+                "owner_id": 7,
+                "printer_name": "Canon-2",
+                "branch_id": 12,
+            }
+        )
+
     async def test_public_upload_does_not_require_an_owner_session(self):
         persisted_order = {}
 
