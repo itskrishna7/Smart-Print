@@ -1,5 +1,7 @@
+import logging
 import os
 import re
+import time
 from pathlib import PurePosixPath
 from typing import NoReturn
 from urllib.parse import urlparse
@@ -8,6 +10,8 @@ import httpx
 from storage3.exceptions import StorageApiError
 from storage3.utils import StorageException
 from supabase import ClientOptions, create_client
+
+logger = logging.getLogger(__name__)
 
 
 class ObjectStorageError(Exception):
@@ -96,8 +100,31 @@ class SupabaseObjectStorage:
         if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404:
             raise ObjectNotFoundError("The storage object was not found.") from None
         if isinstance(error, (StorageApiError, StorageException, httpx.HTTPError, OSError)):
+            status = (
+                error.status
+                if isinstance(error, StorageApiError)
+                else error.response.status_code
+                if isinstance(error, httpx.HTTPStatusError)
+                else None
+            )
+            logger.error(
+                "Supabase Storage request failed; error_type=%s status=%s",
+                type(error).__name__,
+                status,
+            )
             raise ObjectStorageError("Supabase Storage request failed.") from None
         raise error
+
+    @staticmethod
+    def _is_transient_error(error: Exception) -> bool:
+        if isinstance(error, StorageApiError):
+            return error.status == 429 or (
+                isinstance(error.status, int) and 500 <= error.status < 600
+            )
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            return status == 429 or 500 <= status < 600
+        return isinstance(error, httpx.TransportError)
 
     def presign_upload(self, key: str, content_type: str, content_length: int) -> str:
         self.validate_key(key)
@@ -105,10 +132,28 @@ class SupabaseObjectStorage:
             raise ValueError("Only PDF uploads are supported.")
         if content_length < 1:
             raise ValueError("Upload size must be positive.")
-        try:
-            result = self.bucket.create_signed_upload_url(key)
-        except (StorageApiError, StorageException, httpx.HTTPError) as error:
-            self._raise_storage_error(error)
+        for attempt in range(2):
+            try:
+                result = self.bucket.create_signed_upload_url(key)
+                break
+            except (StorageApiError, StorageException, httpx.HTTPError) as error:
+                if attempt == 0 and self._is_transient_error(error):
+                    status = (
+                        error.status
+                        if isinstance(error, StorageApiError)
+                        else error.response.status_code
+                        if isinstance(error, httpx.HTTPStatusError)
+                        else None
+                    )
+                    logger.warning(
+                        "Retrying transient Supabase Storage signing failure; "
+                        "error_type=%s status=%s",
+                        type(error).__name__,
+                        status,
+                    )
+                    time.sleep(0.25)
+                    continue
+                self._raise_storage_error(error)
         signed_url = result.get("signed_url") or result.get("signedUrl")
         if not isinstance(signed_url, str) or not signed_url.startswith("https://"):
             raise ObjectStorageError("Supabase did not return a valid signed upload URL.")

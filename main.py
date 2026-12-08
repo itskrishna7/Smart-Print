@@ -1381,14 +1381,23 @@ async def presign_customer_upload(payload: PresignUploadRequest, request: Reques
         db.close()
 
     try:
-        uploads = [{
-            "filename": item["filename"],
-            "size": item["size"],
-            "url": OBJECT_STORAGE.presign_upload(item["key"], "application/pdf", item["size"]),
-        } for item in manifest]
+        signed_urls = await asyncio.gather(*(
+            _run_thread_to_completion(
+                OBJECT_STORAGE.presign_upload,
+                item["key"],
+                "application/pdf",
+                item["size"],
+            )
+            for item in manifest
+        ))
     except ObjectStorageError:
         logger.error("Could not create signed document upload URLs.")
         raise HTTPException(status_code=503, detail="Document storage is temporarily unavailable.") from None
+    uploads = [{
+        "filename": item["filename"],
+        "size": item["size"],
+        "url": signed_url,
+    } for item, signed_url in zip(manifest, signed_urls)]
     return {
         "upload_token": token,
         "expires_in": UPLOAD_INTENT_TTL_SECONDS,

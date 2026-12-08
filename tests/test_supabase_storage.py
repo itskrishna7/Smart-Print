@@ -161,6 +161,42 @@ class SupabaseStorageTests(unittest.TestCase):
         self.assertEqual(signed_download[2], 300)
         self.assertEqual(signed_download[3], {"download": "customer.pdf"})
 
+    def test_presign_upload_retries_transient_storage_error_once(self):
+        class FlakyBucket(FakeBucket):
+            def create_signed_upload_url(self, key):
+                self.calls.append(("create_signed_upload_url", key))
+                if len(self.calls) == 1:
+                    raise StorageApiError("private response", "InternalError", 503)
+                return {
+                    "signed_url": "https://project.supabase.co/storage/v1/object/upload/sign/bucket/key?token=abc",
+                }
+
+        bucket = FlakyBucket()
+        storage = make_storage(bucket)
+        with self.assertLogs("object_storage", level="WARNING") as captured:
+            result = storage.presign_upload("staging/random-key", "application/pdf", 1024)
+
+        self.assertIn("storage/v1/object/upload/sign/", result)
+        self.assertEqual(len(bucket.calls), 2)
+        self.assertIn("status=503", captured.output[0])
+        self.assertNotIn("private response", captured.output[0])
+
+    def test_presign_upload_does_not_retry_permanent_storage_error(self):
+        class FailingBucket(FakeBucket):
+            def create_signed_upload_url(self, key):
+                self.calls.append(("create_signed_upload_url", key))
+                raise StorageApiError("private response", "InvalidRequest", 400)
+
+        bucket = FailingBucket()
+        storage = make_storage(bucket)
+        with self.assertLogs("object_storage", level="ERROR") as captured:
+            with self.assertRaises(ObjectStorageError):
+                storage.presign_upload("staging/random-key", "application/pdf", 1024)
+
+        self.assertEqual(len(bucket.calls), 1)
+        self.assertIn("status=400", captured.output[0])
+        self.assertNotIn("private response", captured.output[0])
+
     def test_upload_and_download_reject_invalid_types_sizes_and_keys(self):
         storage = make_storage()
         with self.assertRaises(ValueError):
