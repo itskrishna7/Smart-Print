@@ -8,7 +8,7 @@
   },
   "rewrites": [
     {
-      "source": "/(register|login|session|logout|analyze|upload|profiles|reprints|orders|files|merge|qr|branches|printers|inventory|notifications|whatsapp|email|progress|analytics|search)(.*)",
+      "source": "/(health|register|login|session|logout|analyze|upload|profiles|reprints|orders|files|merge|qr|branches|printers|inventory|notifications|whatsapp|email|progress|analytics|search)(.*)",
       "destination": "https://smart-print-lap6.onrender.com/$1$2"
     },
     {

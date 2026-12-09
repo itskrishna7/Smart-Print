@@ -61,11 +61,13 @@ import {
   useParams,
 } from "react-router-dom";
 import {
+  ApiError,
   api,
   formatDate,
   money,
   postFormWithProgress,
   uploadFilesToStorage,
+  wakeBackend,
 } from "./api";
 import type {
   Analysis,
@@ -275,6 +277,10 @@ function CustomerPage({ notify }: { notify: (notice: ToastState | null) => void 
   const displayedColor = forceBw ? 0 : analysis?.color_pages ?? 0;
   const total = forceBw ? analysis?.forced_bw_price ?? 0 : analysis?.analyzed_price ?? 0;
 
+  useEffect(() => {
+    wakeBackend();
+  }, []);
+
   const addFiles = useCallback((incoming: FileList | File[]) => {
     const selected = Array.from(incoming);
     const invalid = selected.find((file) => !file.name.toLowerCase().endsWith(".pdf"));
@@ -382,8 +388,8 @@ function CustomerPage({ notify }: { notify: (notice: ToastState | null) => void 
     setIsSubmitting(true);
     setUploadProgress(0);
     try {
-      const orderPayload = {
-        ...(uploadToken ? { upload_token: uploadToken } : {}),
+      const buildOrderPayload = (token: string | null) => ({
+        ...(token ? { upload_token: token } : {}),
         owner_id: ownerId,
         payment_method: paymentMethod,
         force_bw: String(forceBw),
@@ -394,21 +400,38 @@ function CustomerPage({ notify }: { notify: (notice: ToastState | null) => void 
           ...printSettings,
           color_mode: forceBw ? "B&W" : printSettings.color_mode,
         },
+      });
+      const submitWithToken = async (token: string | null): Promise<CustomerOrderResponse> => {
+        const orderPayload = buildOrderPayload(token);
+        return token
+          ? api<CustomerOrderResponse>("/upload/", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(orderPayload),
+            })
+          : postFormWithProgress<CustomerOrderResponse>("/upload/", (() => {
+              const body = new FormData();
+              files.forEach((file) => body.append("files", file));
+              Object.entries(orderPayload).forEach(([key, value]) => {
+                body.append(key, typeof value === "object" ? JSON.stringify(value) : String(value));
+              });
+              return body;
+            })(), setUploadProgress);
       };
-      const result = uploadToken
-        ? await api<CustomerOrderResponse>("/upload/", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(orderPayload),
-          })
-        : await postFormWithProgress<CustomerOrderResponse>("/upload/", (() => {
-            const body = new FormData();
-            files.forEach((file) => body.append("files", file));
-            Object.entries(orderPayload).forEach(([key, value]) => {
-              body.append(key, typeof value === "object" ? JSON.stringify(value) : String(value));
-            });
-            return body;
-          })(), setUploadProgress);
+
+      let result: CustomerOrderResponse;
+      try {
+        result = await submitWithToken(uploadToken);
+      } catch (error) {
+        const isExpiredUploadSession = Boolean(uploadToken)
+          && error instanceof ApiError
+          && (error.status === 400 || error.status === 409)
+          && error.message.toLowerCase().includes("upload session");
+        if (!isExpiredUploadSession) throw error;
+        const refreshedToken = await uploadFilesToStorage(files, setUploadProgress);
+        setUploadToken(refreshedToken);
+        result = await submitWithToken(refreshedToken);
+      }
       setUploadProgress(100);
       localStorage.setItem(`smartprint_order_${result.order_id}`, JSON.stringify({
         pin: result.pickup_pin,
@@ -691,8 +714,17 @@ function TrackingPage({ notify }: { notify: (notice: ToastState | null) => void 
 
   useEffect(() => {
     void loadOrder();
-    const timer = window.setInterval(() => void loadOrder(), 10000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadOrder();
+    }, 10000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void loadOrder();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [loadOrder]);
 
   const timeline = ["Order received", "Files verified", "Accepted", "Waiting for printing", "Printing", "Quality check", "Ready for pickup", "Completed"];
@@ -828,6 +860,7 @@ function OwnerPage({ notify }: { notify: (notice: ToastState | null) => void }) 
 
   useEffect(() => {
     let active = true;
+    wakeBackend();
     void api<ApiResult<ShopUser>>("/session/")
       .then((result) => {
         if (!result.data) throw new Error("The owner session response was incomplete.");
@@ -840,7 +873,9 @@ function OwnerPage({ notify }: { notify: (notice: ToastState | null) => void }) 
       .catch((error) => {
         if (!active) return;
         setUser(null);
-        if (!(error instanceof Error && error.message.includes("Owner authentication is required"))) {
+        const isUnauthenticated = (error instanceof ApiError && error.status === 401)
+          || (error instanceof Error && error.message.includes("Owner authentication is required"));
+        if (!isUnauthenticated) {
           setAuthMessage(error instanceof Error ? error.message : "Could not verify the owner session.");
         }
       })
@@ -848,11 +883,19 @@ function OwnerPage({ notify }: { notify: (notice: ToastState | null) => void }) 
     return () => { active = false; };
   }, []);
 
+  const handleSessionExpired = useCallback(() => {
+    setUser(null);
+    setAuthMessage("Your session expired. Please sign in again.");
+  }, []);
+
   useEffect(() => {
     if (!user) return;
     let active = true;
-    const load = async () => {
-      setLoading(true);
+    let inFlight = false;
+    const load = async (showSpinner: boolean) => {
+      if (inFlight) return;
+      inFlight = true;
+      if (showSpinner) setLoading(true);
       try {
         const [orderResult, printerResult, inventoryResult] = await Promise.all([
           api<ApiResult<Order[]>>("/orders/"),
@@ -867,25 +910,51 @@ function OwnerPage({ notify }: { notify: (notice: ToastState | null) => void }) 
         setPrinters(printerResult.data);
         setInventory(inventoryResult.data);
       } catch (error) {
-        if (active) notify({ tone: "error", message: error instanceof Error ? error.message : "Could not load the dashboard." });
+        if (!active) return;
+        if (error instanceof ApiError && error.status === 401) {
+          handleSessionExpired();
+          return;
+        }
+        notify({ tone: "error", message: error instanceof Error ? error.message : "Could not load the dashboard." });
       } finally {
-        if (active) setLoading(false);
+        inFlight = false;
+        if (active && showSpinner) setLoading(false);
       }
     };
-    void load();
-    const timer = window.setInterval(() => setRefreshKey((key) => key + 1), 15000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [user, refreshKey, notify]);
+    void load(true);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load(false);
+    }, 15000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void load(false);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [user, refreshKey, notify, handleSessionExpired]);
 
   useEffect(() => {
     if (!user) return;
+    let active = true;
     void api<ApiResult<Array<{ notification_id: number; message: string; created_at: string }>>>(`/notifications/owner/${user.owner_id}`)
       .then((result) => {
+        if (!active) return;
         if (!result.data) throw new Error("The notifications response was incomplete.");
         setNotifications(result.data);
       })
-      .catch((error) => notify({ tone: "error", message: error instanceof Error ? error.message : "Could not load notifications." }));
-  }, [user, notify]);
+      .catch((error) => {
+        if (!active) return;
+        if (error instanceof ApiError && error.status === 401) {
+          handleSessionExpired();
+          return;
+        }
+        notify({ tone: "error", message: error instanceof Error ? error.message : "Could not load notifications." });
+      });
+    return () => { active = false; };
+  }, [user, notify, handleSessionExpired]);
 
   const handleAuth = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

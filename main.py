@@ -54,6 +54,23 @@ async def handle_object_storage_error(request: Request, error: ObjectStorageErro
     return JSONResponse(status_code=status_code, content={"detail": detail})
 
 
+@app.exception_handler(psycopg.OperationalError)
+@app.exception_handler(psycopg.InterfaceError)
+async def handle_database_connection_error(request: Request, error: Exception):
+    logger.error(
+        "Database connection failed; method=%s error_type=%s",
+        request.method,
+        type(error).__name__,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "status": "error",
+            "detail": "Database is temporarily unavailable. Please try again.",
+        },
+    )
+
+
 def _positive_int_setting(name: str, default: int) -> int:
     try:
         value = int(os.getenv(name, str(default)))
@@ -184,10 +201,34 @@ def _hash_password(password: str) -> str:
     )
 
 
+_DB_CONNECT_RETRY_DELAYS = (0.5, 1.5)
+
+
 def get_db_connection():
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL must be configured to connect to PostgreSQL.")
-    return psycopg.connect(DATABASE_URL, connect_timeout=15, sslmode="require")
+    max_attempts = len(_DB_CONNECT_RETRY_DELAYS) + 1
+    for attempt in range(max_attempts):
+        try:
+            return psycopg.connect(
+                DATABASE_URL,
+                connect_timeout=15,
+                sslmode="require",
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5,
+            )
+        except psycopg.OperationalError as error:
+            if attempt < max_attempts - 1:
+                logger.warning(
+                    "Retrying transient PostgreSQL connection failure; attempt=%s error_type=%s",
+                    attempt + 1,
+                    type(error).__name__,
+                )
+                time.sleep(_DB_CONNECT_RETRY_DELAYS[attempt])
+                continue
+            raise
 
 
 def _local_storage_path(key: str) -> str:
@@ -693,9 +734,9 @@ def _delete_upload_file(filename: str) -> bool:
             _storage_delete(filename)
     except ValueError:
         return False
-    except FileNotFoundError:
+    except (FileNotFoundError, ObjectNotFoundError):
         return True
-    except OSError:
+    except (OSError, ObjectStorageError):
         logger.exception("Could not remove an expired PDF.")
         return False
     return True
@@ -1181,6 +1222,11 @@ def _qr_for_order(order_id: str, pickup_pin: str, owner_id: int, cursor) -> None
         "INSERT INTO qr_codes (order_id, owner_id, qr_data, qr_image_path) VALUES (%s, %s, %s, %s)",
         (order_id, owner_id, qr_data, qr_path),
     )
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
 
 
 @app.post("/register/")
@@ -2194,6 +2240,8 @@ def create_smart_reprint(
 @app.get("/orders/")
 def get_all_orders(request: Request):
     owner_id = _owner_id(request)
+    db = None
+    cursor = None
     try:
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
@@ -2207,12 +2255,16 @@ def get_all_orders(request: Request):
             (owner_id,),
         )
         orders = cursor.fetchall()
-        db.close()
         return {"status": "success", "data": orders}
     except HTTPException:
         raise
     except Exception:
         return _internal_error_response("loading orders")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.get("/orders/{order_id}")
 def get_order(order_id: str, request: Request, tracking_token: str | None = None):
@@ -2484,6 +2536,8 @@ def create_branch(
     owner_id: int = Form(...),
 ):
     owner_id = _owner_id(request)
+    db = None
+    cursor = None
     try:
         branch_code = f"BR{random.randint(100, 999)}"
         db = get_db_connection()
@@ -2491,12 +2545,20 @@ def create_branch(
         cursor.execute("INSERT INTO branches (owner_id, branch_name, branch_code, address) VALUES (%s, %s, %s, %s)", 
                       (owner_id, branch_name, branch_code, address))
         db.commit()
-        db.close()
         return {"status": "success", "message": "Branch created successfully!", "branch_code": branch_code}
     except HTTPException:
+        if db is not None:
+            db.rollback()
         raise
     except Exception:
+        if db is not None:
+            db.rollback()
         return _internal_error_response("creating a branch")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.post("/printers/")
 def add_printer(
@@ -2506,17 +2568,18 @@ def add_printer(
     model: str = Form(""),
     branch_id: int = Form(...),
 ):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor()
-        owner_id = _owner_id(request)
         cursor.execute("SELECT branch_id FROM branches WHERE branch_id = %s AND owner_id = %s", (branch_id, owner_id))
         if not cursor.fetchone():
             raise HTTPException(status_code=404, detail="Branch not found for this shop.")
         cursor.execute("INSERT INTO printers (branch_id, printer_name, model) VALUES (%s, %s, %s)", 
                       (branch_id, printer_name, model))
         db.commit()
-        db.close()
         
         background_tasks.add_task(
             manager.broadcast,
@@ -2530,16 +2593,27 @@ def add_printer(
         
         return {"status": "success", "message": "Printer added successfully!"}
     except HTTPException:
+        if db is not None:
+            db.rollback()
         raise
     except Exception:
+        if db is not None:
+            db.rollback()
         return _internal_error_response("registering a printer")
+    finally:
+        if cursor is not None and hasattr(cursor, "close"):
+            cursor.close()
+        if db is not None and hasattr(db, "close"):
+            db.close()
 
 @app.get("/inventory/")
 def get_inventory(request: Request, branch_id: int = None):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
-        owner_id = _owner_id(request)
         if branch_id:
             cursor.execute(
                 "SELECT i.* FROM inventory i JOIN branches b ON b.branch_id = i.branch_id WHERE i.branch_id = %s AND b.owner_id = %s",
@@ -2551,19 +2625,25 @@ def get_inventory(request: Request, branch_id: int = None):
                 (owner_id,),
             )
         inventory = cursor.fetchall()
-        db.close()
         return {"status": "success", "data": inventory}
     except HTTPException:
         raise
     except Exception:
         return _internal_error_response("loading inventory")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.post("/inventory/")
 def update_inventory(request: Request, inventory_id: int = Form(...), current_stock: int = Form(...)):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor()
-        owner_id = _owner_id(request)
         cursor.execute("""
             SELECT i.inventory_id FROM inventory i
             JOIN branches b ON b.branch_id = i.branch_id
@@ -2583,12 +2663,20 @@ def update_inventory(request: Request, inventory_id: int = Form(...), current_st
             (current_stock, inventory_id, owner_id),
         )
         db.commit()
-        db.close()
         return {"status": "success", "message": "Inventory updated successfully!"}
     except HTTPException:
+        if db is not None:
+            db.rollback()
         raise
     except Exception:
+        if db is not None:
+            db.rollback()
         return _internal_error_response("updating inventory")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 # Notification endpoints
 @app.post("/notifications/send")
@@ -2599,6 +2687,8 @@ def send_notification(
     message: str = Form(...),
     type: str = Form("system"),
 ):
+    db = None
+    cursor = None
     try:
         owner_id = _owner_id(request)
         if user_type != "owner" or user_id != owner_id:
@@ -2608,15 +2698,25 @@ def send_notification(
         cursor.execute("INSERT INTO notifications (user_type, user_id, message, type) VALUES (%s, %s, %s, %s)", 
                       (user_type, user_id, message, type))
         db.commit()
-        db.close()
         return {"status": "success", "message": "Notification sent!"}
     except HTTPException:
+        if db is not None:
+            db.rollback()
         raise
     except Exception:
+        if db is not None:
+            db.rollback()
         return _internal_error_response("creating a notification")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.get("/notifications/{user_type}/{user_id}")
 def get_notifications(user_type: str, user_id: int, request: Request):
+    db = None
+    cursor = None
     try:
         owner_id = _owner_id(request)
         if user_type != "owner" or user_id != owner_id:
@@ -2626,14 +2726,16 @@ def get_notifications(user_type: str, user_id: int, request: Request):
         cursor.execute("SELECT * FROM notifications WHERE user_type = %s AND user_id = %s ORDER BY created_at DESC", 
                       (user_type, user_id))
         notifications = cursor.fetchall()
-        db.close()
         return {"status": "success", "data": notifications}
-    except HTTPException:
-        raise
     except HTTPException:
         raise
     except Exception:
         return _internal_error_response("loading notifications")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 # WhatsApp notification endpoint
 @app.post("/whatsapp/send")
@@ -2686,10 +2788,12 @@ def get_progress(order_id: str, request: Request, tracking_token: str | None = N
 # Analytics endpoints
 @app.get("/analytics/revenue")
 def get_revenue_analytics(request: Request, period: str = "monthly", branch_id: int = None):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
-        owner_id = _owner_id(request)
         branch_clause = " AND branch_id = %s" if branch_id else ""
         params = (owner_id, branch_id) if branch_id else (owner_id,)
         if period == "daily":
@@ -2727,19 +2831,25 @@ def get_revenue_analytics(request: Request, period: str = "monthly", branch_id: 
         else:
             raise HTTPException(status_code=400, detail="Period must be daily, monthly, or yearly.")
         data = cursor.fetchall()
-        db.close()
         return {"status": "success", "data": data, "period": period}
     except HTTPException:
         raise
     except Exception:
         return _internal_error_response("loading revenue analytics")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.get("/analytics/orders-trend")
 def get_orders_trend(request: Request, period: str = "monthly", branch_id: int = None):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
-        owner_id = _owner_id(request)
         branch_clause = " AND branch_id = %s" if branch_id else ""
         params = (owner_id, branch_id) if branch_id else (owner_id,)
         if period == "daily":
@@ -2774,19 +2884,25 @@ def get_orders_trend(request: Request, period: str = "monthly", branch_id: int =
         else:
             raise HTTPException(status_code=400, detail="Period must be daily, monthly, or yearly.")
         data = cursor.fetchall()
-        db.close()
         return {"status": "success", "data": data, "period": period}
     except HTTPException:
         raise
     except Exception:
         return _internal_error_response("loading order trend analytics")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.get("/analytics/color-bw-ratio")
 def get_color_bw_ratio(request: Request, branch_id: int = None):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
-        owner_id = _owner_id(request)
         query = """
             SELECT 
                 SUM(color_pages) as total_color,
@@ -2801,7 +2917,6 @@ def get_color_bw_ratio(request: Request, branch_id: int = None):
             params.append(branch_id)
         cursor.execute(query, params)
         result = cursor.fetchone()
-        db.close()
         
         total_color = result['total_color'] or 0
         total_bw = result['total_bw'] or 0
@@ -2821,13 +2936,20 @@ def get_color_bw_ratio(request: Request, branch_id: int = None):
         raise
     except Exception:
         return _internal_error_response("loading print ratio analytics")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.get("/analytics/inventory")
 def get_inventory_analytics(request: Request, branch_id: int = None):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
-        owner_id = _owner_id(request)
         if branch_id:
             cursor.execute("""
                 SELECT i.* FROM inventory i
@@ -2841,7 +2963,6 @@ def get_inventory_analytics(request: Request, branch_id: int = None):
                 WHERE b.owner_id = %s
             """, (owner_id,))
         inventory = cursor.fetchall()
-        db.close()
         
         low_stock = [item for item in inventory if item['current_stock'] <= item['minimum_stock']]
         
@@ -2857,33 +2978,46 @@ def get_inventory_analytics(request: Request, branch_id: int = None):
         raise
     except Exception:
         return _internal_error_response("loading inventory analytics")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 @app.get("/printers/status")
 def get_printers_status(request: Request):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
-        owner_id = _owner_id(request)
         cursor.execute("""
             SELECT p.* FROM printers p
             JOIN branches b ON b.branch_id = p.branch_id
             WHERE b.owner_id = %s
         """, (owner_id,))
         printers = cursor.fetchall()
-        db.close()
         return {"status": "success", "data": printers}
     except HTTPException:
         raise
     except Exception:
         return _internal_error_response("loading printer status")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 # Order search endpoints
 @app.get("/search/orders/{search_type}/{value}")
 def search_orders(search_type: str, value: str, request: Request):
+    db = None
+    cursor = None
     try:
+        owner_id = _owner_id(request)
         db = get_db_connection()
         cursor = db.cursor(row_factory=dict_row)
-        owner_id = _owner_id(request)
         query = "SELECT * FROM orders WHERE owner_id = %s AND "
         params = [owner_id]
         if search_type == "order_id":
@@ -2901,12 +3035,16 @@ def search_orders(search_type: str, value: str, request: Request):
         
         cursor.execute(query, tuple(params))
         orders = cursor.fetchall()
-        db.close()
         return {"status": "success", "data": orders}
     except HTTPException:
         raise
     except Exception:
         return _internal_error_response("searching orders")
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if db is not None:
+            db.close()
 
 # Background task for real-time updates
 @app.on_event("startup")

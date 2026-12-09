@@ -179,6 +179,44 @@ class FileRetentionTests(unittest.TestCase):
 
             self.assertTrue(os.path.exists(outside_file))
 
+    def test_object_storage_delete_handles_missing_and_transient_errors(self):
+        class MissingStorage:
+            def delete(self, key):
+                raise main.ObjectNotFoundError("already deleted")
+
+        class UnavailableStorage:
+            def delete(self, key):
+                raise main.ObjectStorageError("storage unavailable")
+
+        with patch.object(main, "OBJECT_STORAGE", MissingStorage()):
+            self.assertTrue(main._delete_upload_file("expired.pdf"))
+
+        with (
+            patch.object(main, "OBJECT_STORAGE", UnavailableStorage()),
+            self.assertLogs("main", level="ERROR"),
+        ):
+            self.assertFalse(main._delete_upload_file("expired.pdf"))
+
+    def test_get_db_connection_retries_transient_operational_error(self):
+        sentinel = object()
+        with (
+            patch.object(main, "DATABASE_URL", "postgresql://user:pass@db.neon.tech/neondb"),
+            patch.object(
+                main.psycopg,
+                "connect",
+                side_effect=[main.psycopg.OperationalError("wake up"), sentinel],
+            ) as connect,
+            patch.object(main.time, "sleep"),
+            self.assertLogs("main", level="WARNING"),
+        ):
+            result = main.get_db_connection()
+
+        self.assertIs(result, sentinel)
+        self.assertEqual(connect.call_count, 2)
+
+    def test_health_endpoint_returns_ok(self):
+        self.assertEqual(main.health_check(), {"status": "ok"})
+
 
 if __name__ == "__main__":
     unittest.main()

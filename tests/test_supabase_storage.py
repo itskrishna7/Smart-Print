@@ -7,6 +7,7 @@ from unittest.mock import patch
 os.environ["SMARTPRINT_ENV"] = "development"
 
 from fastapi import HTTPException
+import httpx
 from storage3.exceptions import StorageApiError
 from supabase import ClientOptions
 
@@ -196,6 +197,31 @@ class SupabaseStorageTests(unittest.TestCase):
         self.assertEqual(len(bucket.calls), 1)
         self.assertIn("status=400", captured.output[0])
         self.assertNotIn("private response", captured.output[0])
+
+    def test_transport_error_resets_owned_client_and_retries_storage_operations(self):
+        class StaleBucket(FakeBucket):
+            def info(self, key):
+                self.calls.append(("info", key))
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+        stale_client = FakeSupabaseClient(StaleBucket())
+        fresh_bucket = FakeBucket()
+        fresh_client = FakeSupabaseClient(fresh_bucket)
+        with (
+            patch("object_storage.create_client", side_effect=[stale_client, fresh_client]) as create_client,
+            patch("object_storage.time.sleep"),
+        ):
+            storage = SupabaseObjectStorage(
+                url="https://project.supabase.co",
+                service_role_key="test-key",
+                bucket="smartprint-backend",
+            )
+            result = storage.head("staging/file")
+
+        self.assertEqual(result, {"ContentLength": 4})
+        self.assertEqual(create_client.call_count, 2)
+        self.assertIs(storage.client, fresh_client)
+        self.assertEqual(fresh_bucket.calls, [("info", "staging/file")])
 
     def test_upload_and_download_reject_invalid_types_sizes_and_keys(self):
         storage = make_storage()

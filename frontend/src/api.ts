@@ -131,19 +131,100 @@ export interface ApiResult<T> {
   data?: T;
 }
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status = 0) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+const RETRYABLE_GATEWAY_STATUSES = new Set([502, 503, 504]);
+const API_RETRY_DELAYS_MS = [1500, 3000, 5000];
+const STORAGE_PUT_RETRY_DELAYS_MS = [500, 1500];
+let lastWakeAttemptMs = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+export function wakeBackend(): void {
+  const now = Date.now();
+  if (now - lastWakeAttemptMs < 60_000) return;
+  lastWakeAttemptMs = now;
+  void fetch("/health", { method: "GET", cache: "no-store" }).catch(() => {
+    // Best-effort warm-up ping for cold-started backend instances.
+  });
+}
+
+function canRetryRequest(path: string, method: string, isGatewayResponse: boolean): boolean {
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return true;
+  if (isGatewayResponse) return true;
+  return path === "/upload/presign" || path === "/analyze/" || path === "/session/";
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init);
-  if (!response.headers.get("content-type")?.includes("application/json")) {
-    if (response.status === 429) {
-      throw new Error("Too many requests. Please wait a moment and retry.");
+  const method = (init?.method || "GET").toUpperCase();
+  const maxAttempts = API_RETRY_DELAYS_MS.length + 1;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetch(path, init);
+    } catch {
+      if (attempt < maxAttempts - 1 && canRetryRequest(path, method, true)) {
+        await sleep(API_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw new ApiError("The server is waking up or unreachable. Please try again in a moment.", 0);
     }
-    throw new Error(`Request failed (${response.status}): the server returned an unexpected response.`);
+
+    const isJson = Boolean(response.headers.get("content-type")?.includes("application/json"));
+    if (!isJson) {
+      if (response.status === 429) {
+        throw new ApiError("Too many requests. Please wait a moment and retry.", 429);
+      }
+      if (
+        RETRYABLE_GATEWAY_STATUSES.has(response.status)
+        && attempt < maxAttempts - 1
+        && canRetryRequest(path, method, true)
+      ) {
+        await sleep(API_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      if (RETRYABLE_GATEWAY_STATUSES.has(response.status)) {
+        throw new ApiError(
+          "The server is waking up or temporarily unavailable. Please try again in a moment.",
+          response.status,
+        );
+      }
+      throw new ApiError(
+        `Request failed (${response.status}): the server returned an unexpected response.`,
+        response.status,
+      );
+    }
+
+    const result = (await response.json()) as T & { status?: string; message?: string; detail?: string };
+    if (
+      RETRYABLE_GATEWAY_STATUSES.has(response.status)
+      && attempt < maxAttempts - 1
+      && canRetryRequest(path, method, false)
+    ) {
+      await sleep(API_RETRY_DELAYS_MS[attempt]);
+      continue;
+    }
+    if (!response.ok || result.status === "error") {
+      throw new ApiError(
+        result.message || result.detail || `Request failed (${response.status})`,
+        response.status,
+      );
+    }
+    return result;
   }
-  const result = (await response.json()) as T & { status?: string; message?: string; detail?: string };
-  if (!response.ok || result.status === "error") {
-    throw new Error(result.message || result.detail || `Request failed (${response.status})`);
-  }
-  return result;
+
+  throw new ApiError("The server is waking up or temporarily unavailable. Please try again in a moment.", 503);
 }
 
 export function postFormWithProgress<T>(
@@ -202,28 +283,47 @@ export async function uploadFilesToStorage(
   const totalBytes = files.reduce((total, file) => total + file.size, 0);
   const sentBytes = files.map(() => 0);
 
-  await Promise.all(intent.files.map((upload, index) => new Promise<void>((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open("PUT", upload.url);
-    request.setRequestHeader("Content-Type", "application/pdf");
-    request.upload.addEventListener("progress", (event) => {
-      if (!event.lengthComputable) return;
-      sentBytes[index] = event.loaded;
-      onProgress(Math.round((sentBytes.reduce((sum, value) => sum + value, 0) / totalBytes) * 100));
-    });
-    request.addEventListener("load", () => {
-      if (request.status < 200 || request.status >= 300) {
-        reject(new Error(`Document upload failed (${request.status}).`));
+  const uploadSingleFile = async (upload: { url: string }, file: File, index: number): Promise<void> => {
+    const maxAttempts = STORAGE_PUT_RETRY_DELAYS_MS.length + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const request = new XMLHttpRequest();
+          request.open("PUT", upload.url);
+          request.setRequestHeader("Content-Type", "application/pdf");
+          request.upload.addEventListener("progress", (event) => {
+            if (!event.lengthComputable) return;
+            sentBytes[index] = event.loaded;
+            onProgress(Math.round((sentBytes.reduce((sum, value) => sum + value, 0) / totalBytes) * 100));
+          });
+          request.addEventListener("load", () => {
+            if (request.status < 200 || request.status >= 300) {
+              reject(new ApiError(`Document upload failed (${request.status}).`, request.status));
+              return;
+            }
+            sentBytes[index] = file.size;
+            onProgress(Math.round((sentBytes.reduce((sum, value) => sum + value, 0) / totalBytes) * 100));
+            resolve();
+          });
+          request.addEventListener("error", () => reject(new ApiError("Could not connect to document storage.", 0)));
+          request.addEventListener("abort", () => reject(new ApiError("Document upload was cancelled.", -1)));
+          request.send(file);
+        });
         return;
+      } catch (error) {
+        const status = error instanceof ApiError ? error.status : 0;
+        const retryable = status === 0 || status === 429 || (status >= 500 && status < 600);
+        if (attempt < maxAttempts - 1 && retryable) {
+          sentBytes[index] = 0;
+          await sleep(STORAGE_PUT_RETRY_DELAYS_MS[attempt]);
+          continue;
+        }
+        throw error;
       }
-      sentBytes[index] = files[index].size;
-      onProgress(Math.round((sentBytes.reduce((sum, value) => sum + value, 0) / totalBytes) * 100));
-      resolve();
-    });
-    request.addEventListener("error", () => reject(new Error("Could not connect to document storage.")));
-    request.addEventListener("abort", () => reject(new Error("Document upload was cancelled.")));
-    request.send(files[index]);
-  })));
+    }
+  };
+
+  await Promise.all(intent.files.map((upload, index) => uploadSingleFile(upload, files[index], index)));
   return intent.upload_token;
 }
 

@@ -1,9 +1,10 @@
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import PurePosixPath
-from typing import NoReturn
+from typing import Callable, NoReturn, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -12,6 +13,8 @@ from storage3.utils import StorageException
 from supabase import ClientOptions, create_client
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
+_RETRY_BACKOFF_SECONDS = (0.25, 0.75)
 
 
 class ObjectStorageError(Exception):
@@ -54,15 +57,37 @@ class SupabaseObjectStorage:
                 "SMARTPRINT_STORAGE_DOWNLOAD_URL_TTL_SECONDS must be between 60 and 3600."
             )
 
+        self._url = url
+        self._service_role_key = service_role_key
+        self._owns_client = client is None
+        self._client_lock = threading.Lock()
         self.bucket_name = bucket
         self.timeout_seconds = timeout_seconds
         self.download_url_ttl_seconds = download_url_ttl_seconds
-        self.client = client or create_client(
-            url,
-            service_role_key,
-            options=ClientOptions(storage_client_timeout=timeout_seconds),
-        )
+        self.client = client or self._create_supabase_client()
         self.bucket = self.client.storage.from_(bucket)
+
+    def _create_supabase_client(self):
+        return create_client(
+            self._url,
+            self._service_role_key,
+            options=ClientOptions(storage_client_timeout=self.timeout_seconds),
+        )
+
+    def _reset_client(self) -> None:
+        if not self._owns_client:
+            return
+        with self._client_lock:
+            old_client = self.client
+            try:
+                storage_client = getattr(old_client, "storage", None)
+                http_client = getattr(storage_client, "_client", None)
+                if http_client is not None and hasattr(http_client, "close"):
+                    http_client.close()
+            except Exception:
+                pass
+            self.client = self._create_supabase_client()
+            self.bucket = self.client.storage.from_(self.bucket_name)
 
     @classmethod
     def from_environment(cls):
@@ -116,6 +141,14 @@ class SupabaseObjectStorage:
         raise error
 
     @staticmethod
+    def _error_status(error: Exception) -> int | None:
+        if isinstance(error, StorageApiError):
+            return error.status
+        if isinstance(error, httpx.HTTPStatusError):
+            return error.response.status_code
+        return None
+
+    @staticmethod
     def _is_transient_error(error: Exception) -> bool:
         if isinstance(error, StorageApiError):
             return error.status == 429 or (
@@ -124,7 +157,40 @@ class SupabaseObjectStorage:
         if isinstance(error, httpx.HTTPStatusError):
             status = error.response.status_code
             return status == 429 or 500 <= status < 600
-        return isinstance(error, httpx.TransportError)
+        return isinstance(error, (httpx.TransportError, TimeoutError, ConnectionError))
+
+    def _call_with_retry(
+        self,
+        operation: str,
+        action: Callable[[], T],
+        *,
+        catch_os_error: bool = False,
+    ) -> T:
+        caught_types: tuple[type[Exception], ...] = (
+            (StorageApiError, StorageException, httpx.HTTPError, OSError)
+            if catch_os_error
+            else (StorageApiError, StorageException, httpx.HTTPError)
+        )
+        max_attempts = len(_RETRY_BACKOFF_SECONDS) + 1
+        for attempt in range(max_attempts):
+            try:
+                return action()
+            except caught_types as error:
+                if attempt < max_attempts - 1 and self._is_transient_error(error):
+                    logger.warning(
+                        "Retrying transient Supabase Storage %s failure; "
+                        "attempt=%s error_type=%s status=%s",
+                        operation,
+                        attempt + 1,
+                        type(error).__name__,
+                        self._error_status(error),
+                    )
+                    if isinstance(error, (httpx.TransportError, TimeoutError, ConnectionError)):
+                        self._reset_client()
+                    time.sleep(_RETRY_BACKOFF_SECONDS[attempt])
+                    continue
+                self._raise_storage_error(error)
+        raise ObjectStorageError("Supabase Storage request failed.")
 
     def presign_upload(self, key: str, content_type: str, content_length: int) -> str:
         self.validate_key(key)
@@ -132,38 +198,21 @@ class SupabaseObjectStorage:
             raise ValueError("Only PDF uploads are supported.")
         if content_length < 1:
             raise ValueError("Upload size must be positive.")
-        for attempt in range(2):
-            try:
-                result = self.bucket.create_signed_upload_url(key)
-                break
-            except (StorageApiError, StorageException, httpx.HTTPError) as error:
-                if attempt == 0 and self._is_transient_error(error):
-                    status = (
-                        error.status
-                        if isinstance(error, StorageApiError)
-                        else error.response.status_code
-                        if isinstance(error, httpx.HTTPStatusError)
-                        else None
-                    )
-                    logger.warning(
-                        "Retrying transient Supabase Storage signing failure; "
-                        "error_type=%s status=%s",
-                        type(error).__name__,
-                        status,
-                    )
-                    time.sleep(0.25)
-                    continue
-                self._raise_storage_error(error)
+        result = self._call_with_retry(
+            "signing",
+            lambda: self.bucket.create_signed_upload_url(key),
+        )
         signed_url = result.get("signed_url") or result.get("signedUrl")
         if not isinstance(signed_url, str) or not signed_url.startswith("https://"):
             raise ObjectStorageError("Supabase did not return a valid signed upload URL.")
         return signed_url
 
     def head(self, key: str) -> dict:
-        try:
-            result = self.bucket.info(self.validate_key(key))
-        except (StorageApiError, StorageException, httpx.HTTPError) as error:
-            self._raise_storage_error(error)
+        validated_key = self.validate_key(key)
+        result = self._call_with_retry(
+            "metadata",
+            lambda: self.bucket.info(validated_key),
+        )
         metadata = result.get("metadata") if isinstance(result, dict) else None
         size = None
         if isinstance(metadata, dict):
@@ -179,18 +228,21 @@ class SupabaseObjectStorage:
         return {"ContentLength": content_length}
 
     def exists(self, key: str) -> bool:
+        validated_key = self.validate_key(key)
         try:
-            return self.bucket.exists(self.validate_key(key))
-        except (StorageApiError, StorageException, httpx.HTTPError) as error:
-            try:
-                self._raise_storage_error(error)
-            except ObjectNotFoundError:
-                return False
+            return self._call_with_retry(
+                "exists",
+                lambda: self.bucket.exists(validated_key),
+            )
+        except ObjectNotFoundError:
+            return False
 
     def download_file(self, key: str, destination: str) -> None:
-        try:
+        validated_key = self.validate_key(key)
+
+        def _download() -> None:
             result = self.bucket.create_signed_url(
-                self.validate_key(key), self.download_url_ttl_seconds
+                validated_key, self.download_url_ttl_seconds
             )
             signed_url = result.get("signedURL") or result.get("signedUrl")
             if not isinstance(signed_url, str) or not signed_url.startswith("https://"):
@@ -202,43 +254,46 @@ class SupabaseObjectStorage:
                     with open(destination, "wb") as target:
                         for chunk in response.iter_bytes(chunk_size=1024 * 1024):
                             target.write(chunk)
-        except (StorageApiError, StorageException, httpx.HTTPError, OSError) as error:
-            self._raise_storage_error(error)
+
+        self._call_with_retry("download", _download, catch_os_error=True)
 
     def upload_file(self, source: str, key: str, content_type: str) -> None:
-        try:
-            self.bucket.upload(
-                self.validate_key(key),
+        validated_key = self.validate_key(key)
+        self._call_with_retry(
+            "upload",
+            lambda: self.bucket.upload(
+                validated_key,
                 source,
                 file_options={"content-type": content_type, "upsert": "false"},
-            )
-        except (StorageApiError, StorageException, httpx.HTTPError, OSError) as error:
-            self._raise_storage_error(error)
+            ),
+            catch_os_error=True,
+        )
 
     def put_bytes(self, data: bytes, key: str, content_type: str) -> None:
-        try:
-            self.bucket.upload(
-                self.validate_key(key),
+        validated_key = self.validate_key(key)
+        self._call_with_retry(
+            "upload",
+            lambda: self.bucket.upload(
+                validated_key,
                 data,
                 file_options={"content-type": content_type, "upsert": "false"},
-            )
-        except (StorageApiError, StorageException, httpx.HTTPError) as error:
-            self._raise_storage_error(error)
+            ),
+        )
 
     def copy(self, source_key: str, destination_key: str) -> None:
-        try:
-            self.bucket.copy(
-                self.validate_key(source_key),
-                self.validate_key(destination_key),
-            )
-        except (StorageApiError, StorageException, httpx.HTTPError) as error:
-            self._raise_storage_error(error)
+        validated_source = self.validate_key(source_key)
+        validated_destination = self.validate_key(destination_key)
+        self._call_with_retry(
+            "copy",
+            lambda: self.bucket.copy(validated_source, validated_destination),
+        )
 
     def delete(self, key: str) -> None:
-        try:
-            self.bucket.remove([self.validate_key(key)])
-        except (StorageApiError, StorageException, httpx.HTTPError) as error:
-            self._raise_storage_error(error)
+        validated_key = self.validate_key(key)
+        self._call_with_retry(
+            "delete",
+            lambda: self.bucket.remove([validated_key]),
+        )
 
     def presign_download(self, key: str, filename: str, content_type: str) -> str:
         safe_filename = (
@@ -247,14 +302,15 @@ class SupabaseObjectStorage:
             .replace("\r", "")
             .replace("\n", "")
         )
-        try:
-            result = self.bucket.create_signed_url(
-                self.validate_key(key),
+        validated_key = self.validate_key(key)
+        result = self._call_with_retry(
+            "download_signing",
+            lambda: self.bucket.create_signed_url(
+                validated_key,
                 self.download_url_ttl_seconds,
                 options={"download": safe_filename},
-            )
-        except (StorageApiError, StorageException, httpx.HTTPError) as error:
-            self._raise_storage_error(error)
+            ),
+        )
         signed_url = result.get("signedURL") or result.get("signedUrl")
         if not isinstance(signed_url, str) or not signed_url.startswith("https://"):
             raise ObjectStorageError("Supabase did not return a valid signed download URL.")
