@@ -110,11 +110,6 @@ const navItems: NavItem[] = [
   { label: "Settings", icon: Settings, section: "settings" },
 ];
 
-const fadeUp = {
-  hidden: { opacity: 0, y: 14 },
-  visible: { opacity: 1, y: 0 },
-};
-
 function useNotice() {
   const [notice, setNotice] = useState<ToastState | null>(null);
   useEffect(() => {
@@ -183,8 +178,8 @@ function Brand({ compact = false }: { compact?: boolean }) {
       <span className="brand-mark"><Printer size={19} strokeWidth={2.3} /></span>
       {!compact && (
         <span className="brand-copy">
-          <strong>smartprint</strong>
-          <small>PRINT, SIMPLIFIED</small>
+          <strong>SmartPrint</strong>
+          <small>PRINT DESK</small>
         </span>
       )}
     </Link>
@@ -459,29 +454,41 @@ function CustomerPage({ notify }: { notify: (notice: ToastState | null) => void 
     <div className="public-page">
       <PublicHeader />
       <main className="customer-main">
-        <motion.section className="customer-hero" initial="hidden" animate="visible" variants={fadeUp} transition={{ duration: 0.5 }}>
+        <section className="customer-hero">
           <div className="hero-copy">
-            <span className="eyebrow"><span className="live-dot" /> PRINT SHOP · ONLINE</span>
-            <h1>Good work deserves<br /><span>a great print.</span></h1>
-            <p>Upload your documents, get a clear quote, and pick up when it’s ready. A better way to print, from start to finish.</p>
+            <span className="eyebrow">ONLINE PRINT COUNTER</span>
+            <h1>Send your PDFs<br /><span>to the press.</span></h1>
+            <p>Upload your files, inspect the exact black-and-white and color page count, and collect your prints at the counter.</p>
             <div className="hero-trust">
-              <span><Check size={15} /> Instant page analysis</span>
-              <span><Check size={15} /> Secure order tracking</span>
+              <span><Check size={15} /> Automatic page &amp; color count</span>
+              <span><Check size={15} /> Private pickup PIN &amp; QR</span>
             </div>
           </div>
-          <div className="hero-art" aria-hidden="true">
-            <div className="hero-orbit orbit-one" />
-            <div className="hero-orbit orbit-two" />
-            <motion.div className="hero-paper paper-back" animate={{ rotate: [-8, -5, -8], y: [0, -5, 0] }} transition={{ duration: 6, repeat: Infinity }} />
-            <motion.div className="hero-paper paper-front" animate={{ rotate: [5, 2, 5], y: [0, -9, 0] }} transition={{ duration: 5, repeat: Infinity }}>
-              <div className="paper-line line-short" /><div className="paper-line" /><div className="paper-line" />
-              <div className="paper-chart"><span /><span /><span /><span /><span /></div>
-              <div className="paper-line line-mid" /><div className="paper-line line-short" />
-            </motion.div>
-            <div className="floating-chip chip-fast"><Sparkles size={14} /> Ready in ~2 hours</div>
-            <div className="floating-chip chip-pages"><FileText size={14} /> Page-by-page pricing</div>
-          </div>
-        </motion.section>
+          <aside className="hero-rate-card" aria-label="Standard print rates">
+            <div className="rate-card-head">
+              <span className="eyebrow">STANDARD RATE SLIP</span>
+              <span className="rate-card-shop">{shopName}</span>
+            </div>
+            <dl className="rate-list">
+              <div>
+                <dt>Black &amp; White</dt>
+                <dd>₹2 <span>/ page</span></dd>
+              </div>
+              <div>
+                <dt>Color Print</dt>
+                <dd>₹10 <span>/ page</span></dd>
+              </div>
+              <div>
+                <dt>Accepted Files</dt>
+                <dd>PDF <span>up to 50 MB</span></dd>
+              </div>
+              <div>
+                <dt>Pickup Verification</dt>
+                <dd>QR + 4-digit PIN</dd>
+              </div>
+            </dl>
+          </aside>
+        </section>
 
         <div className="customer-workspace">
           <div className="customer-flow">
@@ -527,7 +534,7 @@ function CustomerPage({ notify }: { notify: (notice: ToastState | null) => void 
                 </div>
               ) : (
                 <button className="button button-primary analyze-button" disabled={!files.length || isAnalyzing} onClick={analyzeFiles}>
-                  {isAnalyzing ? <><LoaderCircle className="spin" size={17} /> Analyzing PDFs…</> : <><Sparkles size={17} /> Analyze documents <ArrowRight size={16} /></>}
+                  {isAnalyzing ? <><LoaderCircle className="spin" size={17} /> Analyzing PDFs…</> : <><FileCheck2 size={17} /> Analyze documents <ArrowRight size={16} /></>}
                 </button>
               )}
             </Card>
@@ -1122,11 +1129,15 @@ function OwnerPage({ notify }: { notify: (notice: ToastState | null) => void }) 
         <PublicHeader />
         <main className="auth-layout">
           <div className="auth-story">
-            <span className="eyebrow"><span className="live-dot" /> SMARTPRINT FOR BUSINESS</span>
-            <h1>Your print shop,<br /><span>in perfect flow.</span></h1>
-            <p>Stay on top of every order, printer and page — all from one calm, clear workspace.</p>
-            <div className="auth-benefits"><span><CheckCircle2 size={17} /> One queue for every order</span><span><CheckCircle2 size={17} /> Print-ready batch PDFs</span><span><CheckCircle2 size={17} /> Insights at a glance</span></div>
-            <div className="auth-visual"><div className="auth-visual-lines"><span /><span /><span /></div><div className="auth-visual-total"><small>TODAY'S PRINT SALES</small><strong>₹12,480</strong><span><TrendingUp size={14} /> +18.4% this week</span></div><div className="auth-visual-ring"><Printer size={22} /></div></div>
+            <span className="eyebrow">SHOP OWNER PORTAL</span>
+            <h1>Shop counter &amp;<br /><span>print queue.</span></h1>
+            <p>Manage incoming customer PDFs, merge black-and-white and color batches, and track paper stock and printers from one desk.</p>
+            <div className="auth-benefits"><span><CheckCircle2 size={17} /> Live order queue &amp; status updates</span><span><CheckCircle2 size={17} /> Auto-split B&amp;W and color batch PDFs</span><span><CheckCircle2 size={17} /> Reprints, profiles, and inventory</span></div>
+            <div className="auth-spec-list" aria-label="Counter workflow">
+              <div><span>01</span><strong>Verified PDFs</strong><small>Exact page and color counts before printing</small></div>
+              <div><span>02</span><strong>Batch Runs</strong><small>Combine orders into clean B&amp;W and color jobs</small></div>
+              <div><span>03</span><strong>Counter Handoff</strong><small>Match pickup QR and 4-digit customer PIN</small></div>
+            </div>
           </div>
           <Card className="auth-card">
             <div className="auth-card-brand"><Brand compact /><span>SHOP PORTAL</span></div>
@@ -1294,9 +1305,9 @@ function RevenueSparkline({ orders }: { orders: Order[] }) {
   return (
     <div className="spark-chart">
       <svg viewBox="0 0 600 110" preserveAspectRatio="none" role="img" aria-label="Revenue trend over the last seven days">
-        <defs><linearGradient id="spark-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#00d6c0" stopOpacity=".24" /><stop offset="100%" stopColor="#00d6c0" stopOpacity="0" /></linearGradient></defs>
+        <defs><linearGradient id="spark-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#c84b31" stopOpacity=".18" /><stop offset="100%" stopColor="#c84b31" stopOpacity="0" /></linearGradient></defs>
         <polygon points={`0,110 ${points} 600,110`} fill="url(#spark-fill)" />
-        <polyline points={points} fill="none" stroke="#00d6c0" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
+        <polyline points={points} fill="none" stroke="#c84b31" strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
       </svg>
       <div className="spark-labels">{days.map((item) => <span key={item.day}>{item.day}</span>)}</div>
     </div>
@@ -1694,7 +1705,7 @@ function SettingsSection({ shopName, ownerId, notify }: { shopName: string; owne
   };
   return (
     <div className="dashboard-section settings-grid">
-      <Card className="shop-qr-card"><div className="shop-qr-glow"><div className="shop-qr"><QRCodeSVG value={uploadUrl} size={174} bgColor="#ffffff" fgColor="#101820" level="H" includeMargin /></div></div><div className="shop-qr-copy"><span className="eyebrow">YOUR SHOP QR</span><h2>Make ordering effortless.</h2><p>Customers can scan this code to open your upload page with your shop already selected.</p><div className="shop-url"><span>{uploadUrl}</span><button className="icon-button" aria-label="Copy shop upload URL" onClick={() => void copyLink()}><Share2 size={15} /></button></div><div className="shop-qr-actions"><button className="button button-primary" onClick={download}><ArrowDownToLine size={15} /> Download QR</button><button className="button button-secondary" onClick={() => window.print()}><Printer size={15} /> Print</button><button className="button button-secondary" onClick={() => void share()}><Share2 size={15} /> Share link</button></div></div></Card>
+      <Card className="shop-qr-card"><div className="shop-qr-glow"><div className="shop-qr"><QRCodeSVG value={uploadUrl} size={174} bgColor="#ffffff" fgColor="#1a1917" level="H" includeMargin /></div></div><div className="shop-qr-copy"><span className="eyebrow">YOUR SHOP QR</span><h2>Counter sign &amp; upload link</h2><p>Print and place this QR code at your counter so customers open your upload page directly.</p><div className="shop-url"><span>{uploadUrl}</span><button className="icon-button" aria-label="Copy shop upload URL" onClick={() => void copyLink()}><Share2 size={15} /></button></div><div className="shop-qr-actions"><button className="button button-primary" onClick={download}><ArrowDownToLine size={15} /> Download QR</button><button className="button button-secondary" onClick={() => window.print()}><Printer size={15} /> Print</button><button className="button button-secondary" onClick={() => void share()}><Share2 size={15} /> Share link</button></div></div></Card>
       <Card className="settings-info"><span className="eyebrow">WORKSPACE</span><h3>{shopName}</h3><div className="settings-detail"><span>Shop ID</span><strong>{ownerId}</strong></div><div className="settings-detail"><span>Order intake</span><StatusBadge status="Active" /></div><div className="settings-detail"><span>Backend</span><strong>SmartPrint API</strong></div><button className="button button-quiet signout-button" onClick={() => void signOut()}><LogOut size={15} /> Sign out of this shop</button></Card>
     </div>
   );
